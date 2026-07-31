@@ -7,6 +7,14 @@
  * # Modified: 2026-07-06 22:44 - QA: register dropdown-close listener once (no leak); list names via textContent.
  * # Modified: 2026-07-06 23:06 - QA2: set background via style.backgroundColor; strict equality.
  * # Modified: 2026-07-07 10:28 - v2.1.0: showCount title indicator; customTitle count now follows showCount.
+ *
+ * --- Local modifications (Marco) -------------------------------------------
+ * # Modified: 2026-07-26 - Port of the soldatino13 fork customizations:
+ *   1) module stays visible on an empty list when useKeyboard is on (add button
+ *      remains reachable on a touch mirror),
+ *   2) placeholder text for the empty list (config emptyListText / i18n EMPTY_LIST),
+ *   3) dropdown arrow U+2BC6 -> U+25BC (renders reliably in the mirror font).
+ * ---------------------------------------------------------------------------
  */
 /*jshint esversion: 6 */
 Module.register("MMM-Bring", {
@@ -29,11 +37,33 @@ Module.register("MMM-Bring", {
         // "off" = raw list, "on" = sort by section (no headers), "show" = grouped with headers
         useSections: "on",
         // show a count indicator in the title only when the purchase list is truncated (total > maxItems)
-        showCount: true
+        showCount: true,
+        // LOCAL: text shown when the purchase list is empty; null = use the EMPTY_LIST translation
+        emptyListText: null
     },
 
     getStyles: function () {
         return [this.file('css/styles.css')];
+    },
+
+    // LOCAL: needed so this.translate("EMPTY_LIST") resolves. Keys missing in a
+    // language file fall back to en.json.
+    getTranslations: function () {
+        return {
+            en: "translations/en.json",
+            de: "translations/de.json",
+            es: "translations/es.json",
+            fr: "translations/fr.json",
+            hu: "translations/hu.json",
+            it: "translations/it.json",
+            nb: "translations/nb.json",
+            nl: "translations/nl.json",
+            pl: "translations/pl.json",
+            pt: "translations/pt.json",
+            ru: "translations/ru.json",
+            sv: "translations/sv.json",
+            tr: "translations/tr.json"
+        };
     },
 
     start: function () {
@@ -58,7 +88,7 @@ Module.register("MMM-Bring", {
         const titleBtn = document.createElement("input");
         titleBtn.setAttribute("type", "button");
         titleBtn.className = "bring-titleBtn bright";
-        titleBtn.value = this.config.listName + (suffix || "") + " ⯆";
+        titleBtn.value = this.config.listName + (suffix || "") + " ▼";  // LOCAL: was \u2BC6
         titleBtn.addEventListener("click", function () {
             document.getElementById("bring-dropItems").classList.toggle("show");
         });
@@ -124,10 +154,12 @@ Module.register("MMM-Bring", {
     },
 
     getDom: function () {
-        // hide when there is nothing to show
+        // hide when there is nothing to show.
+        // LOCAL: with useKeyboard on we keep rendering even on an empty list, otherwise
+        // the add button disappears and the list is unreachable from the mirror.
         if (!this.currentList ||
             ((!this.currentList.purchase || this.currentList.purchase.length === 0) &&
-                !this.config.showLatestItems)) {
+                !this.config.showLatestItems && !this.config.useKeyboard)) {
             return document.createElement("span");
         }
 
@@ -227,6 +259,13 @@ Module.register("MMM-Bring", {
             const items = limit(source);
             const listEl = document.createElement("div");
             listEl.className = "bring-list";
+            // LOCAL: placeholder so the empty list reads as empty rather than broken
+            if (items.length === 0) {
+                const placeholder = document.createElement("div");
+                placeholder.className = "bring-empty-placeholder";
+                placeholder.innerText = this.config.emptyListText || this.translate("EMPTY_LIST");
+                listEl.appendChild(placeholder);
+            }
             for (const item of items) {
                 listEl.appendChild(this.buildItemEl(item, this.config.activeItemColor, true));
             }

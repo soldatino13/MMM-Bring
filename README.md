@@ -25,11 +25,16 @@ current MagicMirror / Node versions.
 
 The full list of changes (including bug fixes and the security/QA pass) is in [CHANGELOG.md](CHANGELOG.md).
 
+> **Local build.** This copy is rkorell's 2.1.0 plus three local modifications, marked `LOCAL:`
+> in the source and documented under [Local modifications](#local-modifications). Everything else is
+> unchanged upstream.
+
 ## Features
 * Category grouping / sorting (`useSections`)
 * Touch support (mark bought, add via MMM-Keyboard)
 * Locale support
 * Auto-layout
+* Stays usable on an empty list (local modification)
 
 ## Installing
 ```bash
@@ -83,7 +88,8 @@ The first refresh logs in again automatically (the local token cache is rebuilt)
         locale: "de-DE",
         useKeyboard: false,
         customTitle: "My shopping list", // optional
-        listDropdown: true
+        listDropdown: true,
+        emptyListText: null      // local: overrides the EMPTY_LIST translation
     }
 }
 ```
@@ -106,6 +112,7 @@ The first refresh logs in again automatically (the local token cache is rebuilt)
 | `useKeyboard`     | Use together with MMM-Keyboard to add items. **Type:** `boolean` **Default:** `false` |
 | `customTitle`     | Show this text as the module title (above the list name). When set, the `showCount` count is appended here instead of to the list name. **Type:** `string` **Default:** `undefined` |
 | `listDropdown`    | With more than one list, show a dropdown selector. **Type:** `boolean` **Default:** `true` |
+| `emptyListText`   | *Local modification.* Text shown in place of the list when it holds no items. **Type:** `string` **Default:** `null` (use the `EMPTY_LIST` translation for the active MagicMirror language) |
 
 ### Valid locales
 `de-AT`, `de-CH`, `de-DE`, `es-ES`, `en-GB`, `en-US`, `en-CA`, `en-AU`, `fr-CH`, `fr-FR`, `it-CH`, `it-IT`,
@@ -121,6 +128,31 @@ The first refresh logs in again automatically (the local token cache is rebuilt)
 * **Font.** The item name uses *Museo Sans 500* by Jos Buivenga / [exljbris](https://www.exljbris.com/museosans.html)
   (free weight; attribution as required by its licence). The specification label uses *Roboto Condensed* (the
   MagicMirror default font).
+
+## Local modifications
+
+Three changes on top of upstream 2.1.0, carried over from the earlier
+[soldatino13](https://github.com/soldatino13/MMM-Bring) fork. Each is marked with a `LOCAL:` comment
+in the source, so an upstream `git pull` shows exactly where the conflicts are.
+
+**1. The module no longer hides itself on an empty list.** Upstream returns an empty `<span>` from
+`getDom()` when the purchase list is empty and `showLatestItems` is off — which also removes the `+`
+button, leaving no way back into the list from a touch mirror. The guard now additionally checks
+`useKeyboard`: with the keyboard enabled the module keeps rendering, and the `+` button (appended to
+the last rendered `.bring-list` in `renderPurchase()`) stays reachable.
+
+**2. Placeholder text for the empty list**, so it reads as empty rather than broken. Rendered as
+`.bring-empty-placeholder` inside the list container. The text comes from `emptyListText` if set,
+otherwise from the `EMPTY_LIST` translation key. The frontend now declares `getTranslations()` —
+upstream reads `translations/` only server-side in `BringClient.js` for `OWN_ITEMS`, so
+`this.translate()` had nothing to resolve against. `EMPTY_LIST` is filled in for `de` and `en`; other
+languages fall back to `en.json` until translated.
+
+**3. Dropdown arrow `⯆` (U+2BC6) → `▼` (U+25BC)** in `createDropDown()`, which renders reliably in
+the mirror's font.
+
+`.bring-empty-placeholder` has no CSS rule of its own and inherits the surrounding list styling; add
+one in `css/styles.css` if it should stand out.
 
 ## Credits
 * Original module: **David Werth** — <https://github.com/werthdavid/MMM-Bring>
