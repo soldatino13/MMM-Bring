@@ -15,6 +15,9 @@
  *   API-keyed dicts, _webGetJson cache optional, safeLocale moved after constants.
  * # Modified: 2026-07-27 11:00 - gitleaks:allow on the public community api-key line.
  * # Modified: 2026-08-31 - getCatalogArticles(): flat article list for the add-item modal.
+ * # Modified: 2026-09-01 - catalog articles now carry sectionId + imageSrc (optimistic add).
+ * # Modified: 2026-09-01 - listSignature()/getListSignature(): one-request change probe, so the
+ *   helper can notice a phone-side edit within seconds without a full model rebuild.
  */
 
 const fs = require("fs");
@@ -260,19 +263,30 @@ class BringClient {
         return this._webGetJson(`articles.${locale}.json`, this._articlesCache, locale);
     }
 
-    // Flat, name-sorted list of every known article ({ itemId, name }) — the suggestion
-    // source for the module's add-item modal. itemId is the canonical API key, name the
-    // localized label. Union of the catalog's items and the articles dictionary, since
-    // the articles file also carries entries that sit in no catalog section.
+    // Flat, name-sorted list of every known article — the suggestion source for the
+    // module's add-item modal. itemId is the canonical API key, name the localized label.
+    // Union of the catalog's items and the articles dictionary, since the articles file
+    // also carries entries that sit in no catalog section.
+    // sectionId and imageSrc ride along so the frontend can paint a complete card for a
+    // freshly added item optimistically, without waiting for the confirming poll.
     async getCatalogArticles(locale) {
         const loc = safeLocale(locale || this.locale);
         if (this._catalogArticlesCache[loc]) return this._catalogArticlesCache[loc];
         const pending = (async () => {
             const [catalog, articles] = await Promise.all([this.getCatalog(loc), this.getArticles(loc)]);
             const names = articles || Object.create(null);
+            // same precomputation as getListModel() — getImageSrc would otherwise stringify
+            // the whole articles dictionary once per article
+            const articleHaystack = articles ? JSON.stringify(articles).toLowerCase() : "";
+            const articleKeysLower = articles ? Object.keys(articles).map(k => k.toLowerCase()) : [];
             const ids = new Set(Object.keys(catalog.defaultSection).concat(Object.keys(names)));
             return Array.from(ids)
-                .map((itemId) => ({ itemId, name: names[itemId] || itemId }))
+                .map((itemId) => ({
+                    itemId,
+                    name: names[itemId] || itemId,
+                    sectionId: catalog.defaultSection[itemId] || DEFAULT_OWN_ITEMS_ID,
+                    imageSrc: this.getImageSrc(itemId, null, articleHaystack, articleKeysLower)
+                }))
                 .sort((a, b) => a.name.localeCompare(b.name, loc));
         })();
         this._catalogArticlesCache[loc] = pending;
@@ -398,6 +412,25 @@ class BringClient {
             sections,        // grouped + ordered (for useSections: "show")
             recently
         };
+    }
+
+    // --- change probe --------------------------------------------------------
+    // A full getListModel() is three API calls plus the catalog join. To notice an edit made
+    // in the phone app we only need to know THAT something changed, so the probe reads the bare
+    // list endpoint (one request, ~100 ms) and reduces it to a string. uuid + itemId + spec
+    // covers every edit the display can show: add, remove, buy, un-buy, respecify.
+    static listSignature(purchase, recently) {
+        const part = (arr) => (arr || [])
+            .map((it) => [it.uuid, it.itemId, it.specification || ""].join("\u0001"))
+            .join("\u0002");
+        return part(purchase) + "\u0003" + part(recently);
+    }
+
+    async getListSignature(listId) {
+        await this.ensureAuth();
+        const raw = await this._request("GET", "v2/bringlists/" + listId);
+        const items = (raw && raw.items) || {};
+        return BringClient.listSignature(items.purchase, items.recently);
     }
 
     // --- mutations (modern batch endpoint) ----------------------------------

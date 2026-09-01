@@ -19,6 +19,12 @@
  *   suggestions, replacing the MMM-Keyboard notification round trip.
  * # Modified: 2026-09-01 - suggestion matching: symmetric ß/ss handling; the modal now
  *   opens pre-filled (recently bought first) so it is usable without a keyboard.
+ * # Modified: 2026-09-01 - built-in on-screen keyboard in the add modal (a mirror has no
+ *   hardware keyboard and Electron shows no OS one), side selectable via keyboardPosition
+ *   and flippable at runtime; optimistic add; pending ops survive a stale poll.
+ * # Modified: 2026-09-01 - fastInterval config (backend change probe) so an edit made in the
+ *   phone app shows up within seconds; optimistic add detaches the item first (a re-buy from
+ *   "recently" appeared twice with showLatestItems on).
  * ---------------------------------------------------------------------------
  */
 /*jshint esversion: 6 */
@@ -28,6 +34,19 @@
 const BRING_PENDING_TIMEOUT = 15 * 1000;
 // Suggestion rows shown in the add-item modal.
 const BRING_MAX_SUGGESTIONS = 8;
+// How often an optimistic change may be re-applied over a payload that still contradicts it
+// before we accept the server's version (guards against an endless refresh loop).
+const BRING_PENDING_MAX_REAPPLY = 4;
+// Rate limit + delay for the extra refresh we ask for while a change is still unconfirmed.
+const BRING_REFRESH_MIN_GAP = 3 * 1000;
+const BRING_REFRESH_DELAY = 2500;
+
+// On-screen keyboard layouts. Rows are plain strings, one character per key; the action row
+// (space / backspace / accept) is appended by buildKeyboard().
+const BRING_KEY_ROWS = {
+    qwertz: ["1234567890", "qwertzuiop\u00fc", "asdfghjkl\u00f6\u00e4", "yxcvbnm\u00df-"],
+    qwerty: ["1234567890", "qwertyuiop", "asdfghjkl", "zxcvbnm-"]
+};
 
 Module.register("MMM-Bring", {
 
@@ -35,6 +54,10 @@ Module.register("MMM-Bring", {
         email: "",
         password: "",
         updateInterval: 15,
+        // Seconds between cheap "did anything change?" probes in the node_helper. This is what
+        // makes an edit made in the Bring app appear on the mirror in seconds instead of at the
+        // next updateInterval tick. 0 turns the probe off (plain interval polling).
+        fastInterval: 10,
         listName: undefined,
         showListName: true,
         activeItemColor: "#EE524F",
@@ -44,6 +67,11 @@ Module.register("MMM-Bring", {
         maxLatestItems: 0,
         locale: "de-DE",
         useKeyboard: false,
+        // side the built-in on-screen keyboard sits on, relative to the suggestion list.
+        // "left" (default) or "right"; can also be flipped in the modal itself.
+        keyboardPosition: "left",
+        // null = derive from `locale` (German gets QWERTZ), or force "qwertz" / "qwerty"
+        keyboardLayout: null,
         customTitle: undefined,
         listDropdown: true,
         // "off" = raw list, "on" = sort by section (no headers), "show" = grouped with headers
@@ -88,6 +116,11 @@ Module.register("MMM-Bring", {
         this.modalOverlay = null;
         this.modalInput = null;
         this.modalSuggestions = null;
+        this.modalBody = null;
+        // live keyboard side — seeded from the config, flippable from inside the modal
+        this.keyboardPosition = this.config.keyboardPosition === "right" ? "right" : "left";
+        // throttles the extra refresh requested while an optimistic change is unconfirmed
+        this.lastRefreshRequest = 0;
         this.sendSocketNotification("START_BRING_POLL", this.config);
         this.sendSocketNotification("GET_CATALOG", {locale: this.config.locale});
         // Close the list dropdown on any outside click. Registered ONCE here — attaching this
@@ -145,9 +178,13 @@ Module.register("MMM-Bring", {
         upperPartContainer.className = "bring-list-item-upper-part-container";
         const imageContainer = document.createElement("div");
         imageContainer.className = "bring-list-item-image-container";
-        const image = document.createElement("img");
-        image.src = item.imageSrc;
-        imageContainer.appendChild(image);
+        // an optimistically added free-text item has no image yet — leave the slot empty
+        // rather than requesting a URL that does not exist (broken-image icon)
+        if (item.imageSrc) {
+            const image = document.createElement("img");
+            image.src = item.imageSrc;
+            imageContainer.appendChild(image);
+        }
         upperPartContainer.appendChild(imageContainer);
         el.appendChild(upperPartContainer);
 
@@ -315,12 +352,27 @@ Module.register("MMM-Bring", {
         const modal = document.createElement("div");
         modal.className = "bring-modal";
 
+        const bar = document.createElement("div");
+        bar.className = "bring-modal-bar";
+
         const closeBtn = document.createElement("button");
         closeBtn.className = "bring-modal-close";
         closeBtn.setAttribute("type", "button");
         closeBtn.innerHTML = "&times;";
         closeBtn.addEventListener("click", () => this.closeAddModal());
-        modal.appendChild(closeBtn);
+
+        // Flips the keyboard to the other side of the suggestion list. `keyboardPosition`
+        // only sets the default — whoever is standing in front of the mirror can move it.
+        const flipBtn = document.createElement("button");
+        flipBtn.className = "bring-modal-flip";
+        flipBtn.setAttribute("type", "button");
+        flipBtn.title = this.translate("FLIP_KEYBOARD");
+        flipBtn.innerHTML = "&#8646;";
+        flipBtn.addEventListener("click", () => this.flipKeyboard());
+
+        bar.appendChild(flipBtn);
+        bar.appendChild(closeBtn);
+        modal.appendChild(bar);
 
         const input = document.createElement("input");
         input.className = "bring-modal-input";
@@ -333,30 +385,115 @@ Module.register("MMM-Bring", {
         input.addEventListener("keydown", (event) => {
             if (event.key === "Escape") {
                 this.closeAddModal();
-                return;
+            } else if (event.key === "Enter") {
+                this.submitInput();
             }
-            if (event.key !== "Enter") return;
-            const raw = input.value.trim();
-            if (!raw) {
-                this.closeAddModal(); // Enter on an empty field = cancel
-                return;
-            }
-            // free text, no suggestion picked -> add it as a custom article
-            this.addItem(raw.charAt(0).toUpperCase() + raw.substring(1));
         });
         modal.appendChild(input);
 
+        // keyboard and suggestions sit side by side; the side is a CSS row direction, so
+        // flipping does not have to rebuild (and thereby reset) either of them
+        const body = document.createElement("div");
+        body.className = "bring-modal-body bring-kb-" + this.keyboardPosition;
+
+        const keyboard = this.buildKeyboard();
+
         const suggestions = document.createElement("div");
         suggestions.className = "bring-modal-suggestions";
-        modal.appendChild(suggestions);
+
+        body.appendChild(keyboard);
+        body.appendChild(suggestions);
+        modal.appendChild(body);
 
         overlay.appendChild(modal);
         document.body.appendChild(overlay);
         this.modalOverlay = overlay;
         this.modalInput = input;
         this.modalSuggestions = suggestions;
+        this.modalBody = body;
         this.renderSuggestions(""); // open pre-filled instead of blank
         input.focus();
+    },
+
+    // --- on-screen keyboard ---------------------------------------------------
+    // A mirror has no hardware keyboard and Electron pops no OS keyboard for a focused
+    // input, so the modal brings its own. Keys write straight into the input field.
+
+    buildKeyboard: function () {
+        const kb = document.createElement("div");
+        kb.className = "bring-modal-keyboard";
+        for (const row of BRING_KEY_ROWS[this.keyboardLayoutName()]) {
+            const rowEl = document.createElement("div");
+            rowEl.className = "bring-key-row";
+            for (const ch of row) {
+                rowEl.appendChild(this.buildKey(ch, () => this.typeChar(ch)));
+            }
+            kb.appendChild(rowEl);
+        }
+
+        const actions = document.createElement("div");
+        actions.className = "bring-key-row";
+        actions.appendChild(this.buildKey("\u2423", () => this.typeChar(" "), "bring-key-space"));
+        actions.appendChild(this.buildKey("\u232b", () => this.backspace(), "bring-key-wide"));
+        actions.appendChild(this.buildKey("\u2713", () => this.submitInput(), "bring-key-wide bring-key-accept"));
+        kb.appendChild(actions);
+        return kb;
+    },
+
+    buildKey: function (label, action, extraClass) {
+        const key = document.createElement("button");
+        key.className = "bring-key" + (extraClass ? " " + extraClass : "");
+        key.setAttribute("type", "button");
+        key.textContent = label;
+        // a mousedown on the button would blur the input first — keep the caret where it is
+        key.addEventListener("mousedown", (event) => event.preventDefault());
+        key.addEventListener("click", action);
+        return key;
+    },
+
+    keyboardLayoutName: function () {
+        const forced = this.config.keyboardLayout;
+        if (forced === "qwertz" || forced === "qwerty") return forced;
+        // German keyboards are QWERTZ and need ä/ö/ü/ß; everything else gets QWERTY
+        return String(this.config.locale || "").toLowerCase().indexOf("de") === 0 ? "qwertz" : "qwerty";
+    },
+
+    typeChar: function (ch) {
+        if (!this.modalInput) return;
+        this.modalInput.value += ch;
+        this.renderSuggestions(this.modalInput.value);
+    },
+
+    backspace: function () {
+        if (!this.modalInput) return;
+        this.modalInput.value = this.modalInput.value.slice(0, -1);
+        this.renderSuggestions(this.modalInput.value);
+    },
+
+    flipKeyboard: function () {
+        this.keyboardPosition = this.keyboardPosition === "left" ? "right" : "left";
+        if (this.modalBody) {
+            this.modalBody.className = "bring-modal-body bring-kb-" + this.keyboardPosition;
+        }
+    },
+
+    // Enter or the ✓ key. An empty field cancels; text that names a catalog article exactly
+    // is added as that article (canonical itemId, proper image), anything else as free text.
+    submitInput: function () {
+        if (!this.modalInput) return;
+        const raw = this.modalInput.value.trim();
+        if (!raw) {
+            this.closeAddModal();
+            return;
+        }
+        const needle = this.normalizeTerm(raw);
+        const exact = this.catalogArticles.find((article) => article.norm === needle);
+        if (exact) {
+            this.addItem(exact);
+            return;
+        }
+        const name = raw.charAt(0).toUpperCase() + raw.substring(1);
+        this.addItem({itemId: name, name: name});
     },
 
     closeAddModal: function () {
@@ -365,6 +502,7 @@ Module.register("MMM-Bring", {
         this.modalOverlay = null;
         this.modalInput = null;
         this.modalSuggestions = null;
+        this.modalBody = null;
     },
 
     renderSuggestions: function (term) {
@@ -375,7 +513,7 @@ Module.register("MMM-Bring", {
             row.className = "bring-suggestion-item";
             row.textContent = article.name;
             // the canonical itemId is what the API keys on — never the localized name
-            row.addEventListener("click", () => this.addItem(article.itemId));
+            row.addEventListener("click", () => this.addItem(article));
             this.modalSuggestions.appendChild(row);
         }
     },
@@ -401,17 +539,17 @@ Module.register("MMM-Bring", {
     defaultSuggestions: function () {
         const rows = [];
         const seen = new Set();
-        const push = (itemId, name) => {
-            if (seen.has(itemId)) return;
-            seen.add(itemId);
-            rows.push({itemId: itemId, name: name});
+        const push = (article) => {
+            if (seen.has(article.itemId)) return;
+            seen.add(article.itemId);
+            rows.push(article);
         };
         for (const item of ((this.currentList && this.currentList.recently) || [])) {
-            push(item.itemId, item.name);
+            push(item);
             if (rows.length >= BRING_MAX_SUGGESTIONS) return rows;
         }
         for (const article of this.catalogArticles) {
-            push(article.itemId, article.name);
+            push(article);
             if (rows.length >= BRING_MAX_SUGGESTIONS) break;
         }
         return rows;
@@ -421,6 +559,11 @@ Module.register("MMM-Bring", {
         return String(value || "").toLowerCase().trim() // a field holding only blanks counts as empty
             .replace(/\u00e4/g, "a").replace(/\u00f6/g, "o").replace(/\u00fc/g, "u").replace(/\u00df/g, "ss")
             .normalize("NFD").replace(/[\u0300-\u036f]/g, "") // strip remaining diacritics (e/è/é ...)
+            // The German transliterations, collapsed the same way the umlauts above are, so
+            // "Müsli" and "Muesli" meet at "musli". Applied to catalog name and search term
+            // alike, so the two sides always agree; a few extra infix hits ("Quelle" -> "qulle")
+            // are a fair price for the article being findable at all.
+            .replace(/ae/g, "a").replace(/oe/g, "o").replace(/ue/g, "u")
             // "ss" -> "s" AFTER the ß expansion, so all three spellings of an article meet in the
             // middle: "Soße", "Sosse" and "Sose" all normalize to "sose". Without this the ß rule
             // is one-way and a keyboard without ß never finds the article.
@@ -429,33 +572,68 @@ Module.register("MMM-Bring", {
 
     // A brand-new item uses the same backend call as a click on a "recently" card:
     // markPurchased: false = TO_PURCHASE = "put it on the buy list".
-    addItem: function (itemId) {
-        this.sendSocketNotification("BRING_MUTATE", {itemId: itemId, spec: "", markPurchased: false});
+    // `article` is {itemId, name, sectionId?, imageSrc?} — a catalog entry, a "recently"
+    // item or, for free text, just the typed name.
+    addItem: function (article) {
         this.closeAddModal();
+
+        // Optimistic UI: the card appears at once. Without this the item shows up only after
+        // mutate + poll have both come back, which on the mirror reads as "nothing happened".
+        if (this.currentList && !this.pendingOps[article.itemId]) {
+            const known = this.catalogArticles.find((cat) => cat.itemId === article.itemId);
+            const item = {
+                itemId: article.itemId,
+                uuid: null, // assigned by the server; the confirming payload brings the real one
+                name: article.name || article.itemId,
+                specification: "",
+                imageSrc: article.imageSrc || (known && known.imageSrc) || null,
+                sectionId: article.sectionId || (known && known.sectionId) || null,
+                pending: true
+            };
+            const rec = this.newPendingOp(item, false);
+            // a re-buy picked from "recently" is already in the model — move it rather than
+            // adding a second copy of the same article
+            const moved = this.detachItemLocally(item.itemId, rec) || item;
+            moved.pending = true;
+            this.attachItemLocally(moved, false, rec);
+            rec.item = moved;
+            this.pendingOps[item.itemId] = rec;
+            this.updateDom(0);
+        }
+
+        this.sendSocketNotification("BRING_MUTATE", {itemId: article.itemId, spec: "", markPurchased: false});
     },
 
     socketNotificationReceived: function (notification, payload) {
         if (notification === "LIST_DATA") {
-            // fresh server truth replaces the local model -> every optimistic op is settled
-            const hadPending = this.clearAllPending();
+            const hadPending = Object.keys(this.pendingOps).length > 0;
             this.currentList = payload.currentList;
             this.lists = payload.lists;
             if (!this.config.listName && this.currentList) {
                 this.config.listName = this.currentList.name;
             }
+            // A payload that already contains the change settles it; one that does not is
+            // simply stale (the API is eventually consistent) and must not undo what the user
+            // just did on screen — reapplyPending() puts the optimistic state back and asks
+            // for another refresh.
+            if (this.reapplyPending()) this.requestRefresh();
             // no fade when this payload just confirms what the user already sees
             this.updateDom(hadPending ? 0 : 1000);
         } else if (notification === "CATALOG_DATA") {
             // normalize once here — matchArticles() runs on every keystroke
+            // sectionId/imageSrc are kept, not dropped: they are what lets an optimistically
+            // added card paint its real image and land in the right section straight away
             this.catalogArticles = ((payload && payload.articles) || []).map((article) => ({
                 itemId: article.itemId,
                 name: article.name,
+                sectionId: article.sectionId,
+                imageSrc: article.imageSrc,
                 norm: this.normalizeTerm(article.name)
             }));
         } else if (notification === "MUTATE_FAILED") {
             const failed = payload && payload.item;
             if (!failed) return;
-            const rec = this.clearPending(failed.uuid || ("id:" + failed.itemId));
+            const rec = this.clearPending(failed.itemId);
             if (!rec) return; // not ours (another module instance, or already settled by a poll)
             this.rollbackLocally(rec);
             this.updateDom(0);
@@ -478,16 +656,12 @@ Module.register("MMM-Bring", {
         // Optimistic UI: move the item locally and repaint NOW. The backend still needs
         // two roundtrips (mutate + poll) before LIST_DATA confirms it.
         if (this.currentList) {
-            const key = this.localKeyOf(item);
-            const rec = {removed: [], added: [], item: null, timer: null};
-            const moved = this.detachItemLocally(key, rec) || item;
+            const rec = this.newPendingOp(item, markPurchased);
+            const moved = this.detachItemLocally(item.itemId, rec) || item;
             moved.pending = true;
             this.attachItemLocally(moved, markPurchased, rec);
             rec.item = moved;
-            rec.timer = setTimeout(() => {
-                if (this.clearPending(key)) this.updateDom(0);
-            }, BRING_PENDING_TIMEOUT);
-            this.pendingOps[key] = rec;
+            this.pendingOps[item.itemId] = rec;
             this.updateDom(0);
         }
 
@@ -501,20 +675,78 @@ Module.register("MMM-Bring", {
 
     // --- optimistic-UI bookkeeping -------------------------------------------
 
-    // Stable identity across the local collections. Server items always carry a uuid;
-    // items known by name only (a fresh add) fall back to the itemId.
-    localKeyOf: function (item) {
-        return item.uuid || ("id:" + item.itemId);
+    // itemId — not uuid — is the identity used throughout the optimistic bookkeeping: it is
+    // the key the API itself mutates on, it exists before the server has assigned a uuid to a
+    // freshly added item, and it survives the uuid change Bring performs when an item moves
+    // between "recently" and the buy list. One pending op per article at a time.
+    newPendingOp: function (item, markPurchased) {
+        const rec = {
+            itemId: item.itemId,
+            markPurchased: markPurchased,
+            removed: [],
+            added: [],
+            item: item,
+            attempts: 0,
+            timer: null
+        };
+        // Safety net: an op that is never confirmed (lost payload, article renamed server-side)
+        // must not leave its card dimmed and untappable forever.
+        rec.timer = setTimeout(() => {
+            if (this.clearPending(rec.itemId)) this.updateDom(0);
+        }, BRING_PENDING_TIMEOUT);
+        return rec;
+    },
+
+    // Does the freshly received list already reflect this pending change?
+    serverAgrees: function (rec) {
+        const onList = ((this.currentList && this.currentList.purchase) || [])
+            .some((it) => it.itemId === rec.itemId);
+        return rec.markPurchased ? !onList : onList;
+    },
+
+    // Re-apply every optimistic change the new payload does not show yet, and report whether
+    // any is still outstanding. Returns true when another refresh is worth asking for.
+    reapplyPending: function () {
+        let outstanding = false;
+        for (const key of Object.keys(this.pendingOps)) {
+            const rec = this.pendingOps[key];
+            if (this.serverAgrees(rec)) {
+                this.clearPending(key); // confirmed — the payload's own item takes over
+                continue;
+            }
+            if (++rec.attempts > BRING_PENDING_MAX_REAPPLY) {
+                this.clearPending(key); // give up arguing with the server and show its truth
+                continue;
+            }
+            // the previous recordings point into the discarded model — start fresh on this one
+            rec.removed = [];
+            rec.added = [];
+            const moved = this.detachItemLocally(rec.itemId, rec) || rec.item;
+            moved.pending = true;
+            this.attachItemLocally(moved, rec.markPurchased, rec);
+            rec.item = moved;
+            outstanding = true;
+        }
+        return outstanding;
+    },
+
+    // Ask the backend for an extra poll while a change is still unconfirmed. Throttled, and
+    // bounded by BRING_PENDING_MAX_REAPPLY, so a permanently disagreeing server cannot loop.
+    requestRefresh: function () {
+        const now = Date.now();
+        if (now - this.lastRefreshRequest < BRING_REFRESH_MIN_GAP) return;
+        this.lastRefreshRequest = now;
+        setTimeout(() => this.sendSocketNotification("REFRESH_NOW"), BRING_REFRESH_DELAY);
     },
 
     // Pull the item out of every local collection, recording where it sat so a failed
     // mutation can be undone without waiting for the next poll.
-    detachItemLocally: function (key, rec) {
+    detachItemLocally: function (itemId, rec) {
         const cur = this.currentList;
         let found = null;
         const pull = (arr) => {
             if (!Array.isArray(arr)) return null;
-            const idx = arr.findIndex((it) => this.localKeyOf(it) === key);
+            const idx = arr.findIndex((it) => it.itemId === itemId);
             if (idx === -1) return null;
             const value = arr[idx];
             arr.splice(idx, 1);
@@ -560,7 +792,9 @@ Module.register("MMM-Bring", {
         if (Array.isArray(cur.sections)) {
             let section = cur.sections.find((s) => s.sectionId === item.sectionId);
             if (!section) {
-                section = {sectionId: item.sectionId, name: item.sectionId, items: []};
+                // an optimistically added item may have no catalog section at all
+                const label = item.sectionId || this.translate("OWN_ITEMS");
+                section = {sectionId: item.sectionId, name: label, items: []};
                 cur.sections.push(section);
                 rec.added.push({arr: cur.sections, value: section});
             }
@@ -590,12 +824,6 @@ Module.register("MMM-Bring", {
         delete this.pendingOps[key];
         if (rec.item) delete rec.item.pending;
         return rec;
-    },
-
-    clearAllPending: function () {
-        const keys = Object.keys(this.pendingOps);
-        for (const key of keys) this.clearPending(key);
-        return keys.length > 0;
     }
 
 });

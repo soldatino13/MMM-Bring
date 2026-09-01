@@ -1,5 +1,6 @@
 {
     "OWN_ITEMS": "Own Items",
-    "EMPTY_LIST": "List is empty – add an item!",
-    "ADD_ITEM": "Add an item"
+    "EMPTY_LIST": "List empty",
+    "ADD_ITEM": "Add an item",
+    "FLIP_KEYBOARD": "Move keyboard to the other side"
 }

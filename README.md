@@ -31,8 +31,10 @@ The full list of changes (including bug fixes and the security/QA pass) is in [C
 
 ## Features
 * Category grouping / sorting (`useSections`)
-* Touch support: mark bought with instant (optimistic) feedback, add items through a built-in modal
-  with catalog suggestions — no MMM-Keyboard required (local modification)
+* Touch support: mark bought and add items with instant (optimistic) feedback, through a built-in
+  modal with its own on-screen keyboard and catalog suggestions — no MMM-Keyboard required
+  (local modification)
+* Near-live updates: changes made in the Bring app show up within seconds (`fastInterval`, local modification)
 * Locale support
 * Auto-layout
 * Stays usable on an empty list (local modification)
@@ -76,7 +78,8 @@ The first refresh logs in again automatically (the local token cache is rebuilt)
     config: {
         email: "USER@EXAMPLE.COM",
         password: "SECRET",
-        updateInterval: 15,       // minutes
+        updateInterval: 15,       // minutes (full reload)
+        fastInterval: 10,         // local: seconds between change probes, 0 = off
         listName: "Home",         // optional; default = your default list
         showListName: true,
         showCount: true,          // show a count when the list is longer than maxItems
@@ -88,6 +91,8 @@ The first refresh logs in again automatically (the local token cache is rebuilt)
         maxLatestItems: 0,
         locale: "de-DE",
         useKeyboard: false,
+        keyboardPosition: "left", // local: on-screen keyboard side, "left" | "right"
+        keyboardLayout: null,     // local: null = derive from locale, or "qwertz" | "qwerty"
         customTitle: "My shopping list", // optional
         listDropdown: true,
         emptyListText: null      // local: overrides the EMPTY_LIST translation
@@ -99,7 +104,8 @@ The first refresh logs in again automatically (the local token cache is rebuilt)
 |-------------------|-------------|
 | `email`           | *Required.* Bring! account email. |
 | `password`        | *Required.* Bring! account password. |
-| `updateInterval`  | How often the list is reloaded. **Type:** `number` (minutes) **Default:** `15` |
+| `updateInterval`  | How often the whole list model is rebuilt (items, sections, section order, list names). **Type:** `number` (minutes) **Default:** `15` |
+| `fastInterval`    | *Local modification.* How often the node helper asks the API whether anything changed. The probe is a single request against the bare list endpoint (~100 ms), so a change made in the Bring app reaches the mirror within roughly this many seconds instead of waiting for the next `updateInterval` tick. A change triggers a full reload immediately; an unchanged list costs nothing more. `0` turns the probe off and leaves plain interval polling. Values below `3` are clamped to `3`. **Type:** `number` (seconds) **Default:** `10` |
 | `listName`        | Name of the list to display. **Type:** `string` **Default:** your default list |
 | `showListName`    | Show the list name as title. **Type:** `boolean` **Default:** `true` |
 | `showCount`       | When the purchase list is longer than `maxItems`, show a count. Appended to the title as ` (total)` (e.g. `Home (11)`); if there is no title (`showListName: false` and no `customTitle`) it is shown alone as `...[maxItems/total]` (e.g. `...[8/11]`). Never shown when `maxItems: 0`. **Type:** `boolean` **Default:** `true` |
@@ -110,7 +116,9 @@ The first refresh logs in again automatically (the local token cache is rebuilt)
 | `maxItems`        | Max items to display. **Type:** `number` **Default:** `0` (all) |
 | `maxLatestItems`  | Max recent items to display. **Type:** `number` **Default:** `0` (all) |
 | `locale`          | Fallback language if the list has no `listArticleLanguage`. **Type:** `string` **Default:** `de-DE` |
-| `useKeyboard`     | *Local modification.* Show the `+` tile and open the module's own add-item modal (text field + catalog suggestion list) on tap. No MMM-Keyboard needed any more; `false` hides both the `+` and the modal. **Type:** `boolean` **Default:** `false` |
+| `useKeyboard`     | *Local modification.* Show the `+` tile and open the module's own add-item modal on tap — text field, **built-in on-screen keyboard** and catalog suggestion list. MMM-Keyboard is not needed any more; `false` hides both the `+` and the modal. **Type:** `boolean` **Default:** `false` |
+| `keyboardPosition`| *Local modification.* Which side of the suggestion list the on-screen keyboard sits on. Only the starting side — the `⇆` button in the modal moves it to the other one at any time. On screens narrower than 900 px the keyboard always sits below the suggestions. **Type:** `string` (`"left"` \| `"right"`) **Default:** `"left"` |
+| `keyboardLayout`  | *Local modification.* Key layout of the on-screen keyboard. `null` derives it from `locale`: a `de-*` locale gets QWERTZ (incl. `ä ö ü ß`), everything else QWERTY. **Type:** `string` (`"qwertz"` \| `"qwerty"`) **Default:** `null` |
 | `customTitle`     | Show this text as the module title (above the list name). When set, the `showCount` count is appended here instead of to the list name. **Type:** `string` **Default:** `undefined` |
 | `listDropdown`    | With more than one list, show a dropdown selector. **Type:** `boolean` **Default:** `true` |
 | `emptyListText`   | *Local modification.* Text shown in place of the list when it holds no items. **Type:** `string` **Default:** `null` (use the `EMPTY_LIST` translation for the active MagicMirror language) |
@@ -146,35 +154,73 @@ the last rendered `.bring-list` in `renderPurchase()`) stays reachable.
 `.bring-empty-placeholder` inside the list container. The text comes from `emptyListText` if set,
 otherwise from the `EMPTY_LIST` translation key. The frontend now declares `getTranslations()` —
 upstream reads `translations/` only server-side in `BringClient.js` for `OWN_ITEMS`, so
-`this.translate()` had nothing to resolve against. `EMPTY_LIST` is filled in for `de` and `en`; other
+`this.translate()` had nothing to resolve against. `EMPTY_LIST` is filled in for `de` (`Liste leer`)
+and `en` (`List empty`) — deliberately terse, since it shares its row with the `+` tile; other
 languages fall back to `en.json` until translated.
 
 **3. Dropdown arrow `⯆` (U+2BC6) → `▼` (U+25BC)** in `createDropDown()`, which renders reliably in
 the mirror's font.
 
-**4. Optimistic UI on item taps.** A tap used to send `BRING_MUTATE` and then wait for two network
-roundtrips (`client.mutate()` + the confirming poll) before anything moved on screen. The frontend now
-moves the item in its local model immediately (out of the buy list, or over into *recently* / back onto
-the buy list), marks it `pending` and repaints with `updateDom(0)`. Pending cards are dimmed and
-`pointer-events: none` (`.bring-item-pending`), so a double tap is ignored. If the mutation fails, the
-backend answers with a new `MUTATE_FAILED` socket notification carrying the original item and the
-frontend rolls its local model back; the next `LIST_DATA` clears all pending marks (a safety timeout
-of 15 s does the same should that payload never arrive).
+**4. Optimistic UI on item taps and on adding.** A tap used to send `BRING_MUTATE` and then wait for two
+network roundtrips (`client.mutate()` + the confirming poll) before anything moved on screen. The
+frontend now changes its local model immediately — moving the item out of the buy list, over into
+*recently* or back onto it, and inserting a freshly added article as a complete card — marks it
+`pending` and repaints with `updateDom(0)`. Pending cards are dimmed and `pointer-events: none`
+(`.bring-item-pending`), so a double tap is ignored. If the mutation fails, the backend answers with a
+`MUTATE_FAILED` socket notification carrying the original item and the frontend rolls its local model
+back.
 
-**5. Built-in add-item modal** (`useKeyboard: true`), replacing the `KEYBOARD` / `KEYBOARD_INPUT`
-notification pair — MMM-Keyboard is no longer needed and its handlers are gone. Tapping `+` appends a
-`.bring-modal-overlay` to `document.body` (not to `getDom()`, which `updateDom()` would tear down
-mid-typing) holding an autofocused text field, a suggestion list and a close button. Typing filters the
+The Bring! API is *eventually consistent*: the poll fired right after a mutation regularly still returns
+the pre-mutation list. Taking that payload at face value would bounce the change back on screen and
+leave it wrong until the next interval — which is exactly what "the app already shows it, the mirror
+does not" looks like. So an arriving `LIST_DATA` is reconciled rather than trusted blindly
+(`reapplyPending()`): a payload that already contains the change settles it, one that does not gets the
+optimistic state re-applied while the frontend asks for another refresh (`REFRESH_NOW`, throttled).
+The backend additionally fires one confirming poll 4 s after every mutation. After four fruitless
+attempts — or 15 s, whichever comes first — the server's version wins, so nothing can stay stuck.
+All optimistic bookkeeping is keyed by `itemId`, not `uuid`: it exists before the server has assigned
+one and survives the `uuid` change Bring! performs when an item moves between the two lists.
+
+**5. Built-in add-item modal with its own keyboard** (`useKeyboard: true`), replacing the `KEYBOARD` /
+`KEYBOARD_INPUT` notification pair — MMM-Keyboard is no longer needed and its handlers are gone.
+Tapping `+` appends a `.bring-modal-overlay` to `document.body` (not to `getDom()`, which `updateDom()`
+would tear down mid-typing) holding an autofocused text field, an **on-screen keyboard**, a suggestion
+list and a close button.
+
+The keyboard is part of the module because a mirror has no hardware keyboard and Electron pops no OS
+keyboard for a focused input — the field alone was unusable. Layout follows `keyboardLayout`, or the
+`locale` when that is `null` (QWERTZ with `ä ö ü ß` for German, QWERTY otherwise), plus a digit row and
+an action row with space, `⌫` and `✓`. Keys write straight into the input and re-filter the suggestions
+on every press; `mousedown` is suppressed on them so the caret never leaves the field. It sits beside
+the suggestion list on the side given by `keyboardPosition` (`"left"` by default) — the switch is a CSS
+`flex-direction`, so the `⇆` button in the modal can flip it mid-typing without rebuilding anything.
+Below 900 px of width both stack vertically instead.
+
+Typing filters the
 Bring! article catalog case-insensitively and umlaut-tolerantly (ä→a, ö→o, ü→u, ß→ss→s, plus diacritic
 stripping), prefix matches first, at most 8 rows. The `ß` rule collapses to a single `s` on *both* sides,
 so `Soße`, `Sosse` and `Sose` all find the same article — a keyboard without `ß` is not a dead end.
 With an empty field the dialog is not blank: it pre-fills with the recently bought items (the likely
 re-buys) topped up from the head of the catalog, so it can be driven by touch alone without any
-keyboard. Tapping a suggestion adds that article by its canonical `itemId`; Enter adds the typed text
-as a custom article (first letter upper-cased); Enter on an empty field, `×`, `Esc` or a tap beside the
-dialog closes it. The catalog comes from the new
-`GET_CATALOG` / `CATALOG_DATA` socket pair, served by `BringClient.getCatalogArticles()` — the public
-locale files the module already fetches for grouping, so no extra requests and no new dependencies.
+keyboard at all. Tapping a suggestion adds that article by its canonical `itemId`; `✓` or Enter adds the
+typed text — as the catalog article when the text names one exactly, as a custom article (first letter
+upper-cased) otherwise; Enter on an empty field, `×`, `Esc` or a tap beside the dialog closes it.
+The catalog comes from the `GET_CATALOG` / `CATALOG_DATA` socket pair, served by
+`BringClient.getCatalogArticles()` — the public locale files the module already fetches for grouping,
+so no extra requests and no new dependencies. Each catalog entry carries its `sectionId` and `imageSrc`
+along, which is what lets an added item appear as a finished card instead of a placeholder.
+
+**6. Two-tier polling (`fastInterval`).** Optimistic UI only covers taps made *on the mirror*.
+Anything done in the phone app still had to wait for the next `updateInterval` tick — a full minute or
+more of the mirror showing a list the app had already moved on from. A full refresh is too expensive to
+run on a short interval (`getListModel()` is three API calls plus the catalog join), so the helper now
+polls in two tiers: a probe every `fastInterval` seconds reads only the bare list endpoint (one request,
+~100 ms) and reduces it to a signature over `uuid + itemId + specification` of both lists
+(`BringClient.listSignature()`); a changed signature triggers the full poll at once, an unchanged one
+costs nothing further. The `updateInterval` poll stays as it was and remains the safety net — it always
+sends `LIST_DATA`, so the display re-syncs even if the frontend's local model has drifted, and it is
+what picks up section reorders and renames, which the item signature does not see. `poll()` seeds the
+signature from the payload it just fetched, so a full poll never makes the next probe fire again.
 
 `.bring-empty-placeholder` has no CSS rule of its own and inherits the surrounding list styling; add
 one in `css/styles.css` if it should stand out.

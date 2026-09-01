@@ -1,5 +1,6 @@
 {
     "OWN_ITEMS": "Eigene Artikel",
-    "EMPTY_LIST": "Liste leer – Artikel hinzufügen!",
-    "ADD_ITEM": "Artikel hinzufügen"
+    "EMPTY_LIST": "Liste leer",
+    "ADD_ITEM": "Artikel hinzufügen",
+    "FLIP_KEYBOARD": "Tastatur auf die andere Seite"
 }
