@@ -1,4 +1,5 @@
 {
     "OWN_ITEMS": "Own Items",
-    "EMPTY_LIST": "List is empty – add an item!"
+    "EMPTY_LIST": "List is empty – add an item!",
+    "ADD_ITEM": "Add an item"
 }

@@ -14,6 +14,7 @@
  * # Modified: 2026-07-06 23:06 - QA2: graceful catalog-fetch fallback, null-proto maps for
  *   API-keyed dicts, _webGetJson cache optional, safeLocale moved after constants.
  * # Modified: 2026-07-27 11:00 - gitleaks:allow on the public community api-key line.
+ * # Modified: 2026-08-31 - getCatalogArticles(): flat article list for the add-item modal.
  */
 
 const fs = require("fs");
@@ -61,6 +62,7 @@ class BringClient {
         // in-memory caches for the static public locale files
         this._catalogCache = {};
         this._articlesCache = {};
+        this._catalogArticlesCache = {}; // holds promises, so concurrent callers share one fetch
     }
 
     // --- persistent token store (tiny fs JSON, replaces data-store) ---------
@@ -256,6 +258,27 @@ class BringClient {
 
     async getArticles(locale) {
         return this._webGetJson(`articles.${locale}.json`, this._articlesCache, locale);
+    }
+
+    // Flat, name-sorted list of every known article ({ itemId, name }) — the suggestion
+    // source for the module's add-item modal. itemId is the canonical API key, name the
+    // localized label. Union of the catalog's items and the articles dictionary, since
+    // the articles file also carries entries that sit in no catalog section.
+    async getCatalogArticles(locale) {
+        const loc = safeLocale(locale || this.locale);
+        if (this._catalogArticlesCache[loc]) return this._catalogArticlesCache[loc];
+        const pending = (async () => {
+            const [catalog, articles] = await Promise.all([this.getCatalog(loc), this.getArticles(loc)]);
+            const names = articles || Object.create(null);
+            const ids = new Set(Object.keys(catalog.defaultSection).concat(Object.keys(names)));
+            return Array.from(ids)
+                .map((itemId) => ({ itemId, name: names[itemId] || itemId }))
+                .sort((a, b) => a.name.localeCompare(b.name, loc));
+        })();
+        this._catalogArticlesCache[loc] = pending;
+        // a failed fetch must not be cached — drop it so the next request retries
+        pending.catch(() => { delete this._catalogArticlesCache[loc]; });
+        return pending;
     }
 
     // --- image url (original normalization; catalog haystack/keys precomputed by the caller) ---

@@ -25,13 +25,14 @@ current MagicMirror / Node versions.
 
 The full list of changes (including bug fixes and the security/QA pass) is in [CHANGELOG.md](CHANGELOG.md).
 
-> **Local build.** This copy is rkorell's 2.1.0 plus three local modifications, marked `LOCAL:`
+> **Local build.** This copy is rkorell's 2.1.0 plus the local modifications marked `LOCAL:`
 > in the source and documented under [Local modifications](#local-modifications). Everything else is
 > unchanged upstream.
 
 ## Features
 * Category grouping / sorting (`useSections`)
-* Touch support (mark bought, add via MMM-Keyboard)
+* Touch support: mark bought with instant (optimistic) feedback, add items through a built-in modal
+  with catalog suggestions — no MMM-Keyboard required (local modification)
 * Locale support
 * Auto-layout
 * Stays usable on an empty list (local modification)
@@ -109,7 +110,7 @@ The first refresh logs in again automatically (the local token cache is rebuilt)
 | `maxItems`        | Max items to display. **Type:** `number` **Default:** `0` (all) |
 | `maxLatestItems`  | Max recent items to display. **Type:** `number` **Default:** `0` (all) |
 | `locale`          | Fallback language if the list has no `listArticleLanguage`. **Type:** `string` **Default:** `de-DE` |
-| `useKeyboard`     | Use together with MMM-Keyboard to add items. **Type:** `boolean` **Default:** `false` |
+| `useKeyboard`     | *Local modification.* Show the `+` tile and open the module's own add-item modal (text field + catalog suggestion list) on tap. No MMM-Keyboard needed any more; `false` hides both the `+` and the modal. **Type:** `boolean` **Default:** `false` |
 | `customTitle`     | Show this text as the module title (above the list name). When set, the `showCount` count is appended here instead of to the list name. **Type:** `string` **Default:** `undefined` |
 | `listDropdown`    | With more than one list, show a dropdown selector. **Type:** `boolean` **Default:** `true` |
 | `emptyListText`   | *Local modification.* Text shown in place of the list when it holds no items. **Type:** `string` **Default:** `null` (use the `EMPTY_LIST` translation for the active MagicMirror language) |
@@ -131,8 +132,8 @@ The first refresh logs in again automatically (the local token cache is rebuilt)
 
 ## Local modifications
 
-Three changes on top of upstream 2.1.0, carried over from the earlier
-[soldatino13](https://github.com/soldatino13/MMM-Bring) fork. Each is marked with a `LOCAL:` comment
+Changes on top of upstream 2.1.0; 1–3 are carried over from the earlier
+[soldatino13](https://github.com/soldatino13/MMM-Bring) fork and marked with a `LOCAL:` comment
 in the source, so an upstream `git pull` shows exactly where the conflicts are.
 
 **1. The module no longer hides itself on an empty list.** Upstream returns an empty `<span>` from
@@ -150,6 +151,30 @@ languages fall back to `en.json` until translated.
 
 **3. Dropdown arrow `⯆` (U+2BC6) → `▼` (U+25BC)** in `createDropDown()`, which renders reliably in
 the mirror's font.
+
+**4. Optimistic UI on item taps.** A tap used to send `BRING_MUTATE` and then wait for two network
+roundtrips (`client.mutate()` + the confirming poll) before anything moved on screen. The frontend now
+moves the item in its local model immediately (out of the buy list, or over into *recently* / back onto
+the buy list), marks it `pending` and repaints with `updateDom(0)`. Pending cards are dimmed and
+`pointer-events: none` (`.bring-item-pending`), so a double tap is ignored. If the mutation fails, the
+backend answers with a new `MUTATE_FAILED` socket notification carrying the original item and the
+frontend rolls its local model back; the next `LIST_DATA` clears all pending marks (a safety timeout
+of 15 s does the same should that payload never arrive).
+
+**5. Built-in add-item modal** (`useKeyboard: true`), replacing the `KEYBOARD` / `KEYBOARD_INPUT`
+notification pair — MMM-Keyboard is no longer needed and its handlers are gone. Tapping `+` appends a
+`.bring-modal-overlay` to `document.body` (not to `getDom()`, which `updateDom()` would tear down
+mid-typing) holding an autofocused text field, a suggestion list and a close button. Typing filters the
+Bring! article catalog case-insensitively and umlaut-tolerantly (ä→a, ö→o, ü→u, ß→ss→s, plus diacritic
+stripping), prefix matches first, at most 8 rows. The `ß` rule collapses to a single `s` on *both* sides,
+so `Soße`, `Sosse` and `Sose` all find the same article — a keyboard without `ß` is not a dead end.
+With an empty field the dialog is not blank: it pre-fills with the recently bought items (the likely
+re-buys) topped up from the head of the catalog, so it can be driven by touch alone without any
+keyboard. Tapping a suggestion adds that article by its canonical `itemId`; Enter adds the typed text
+as a custom article (first letter upper-cased); Enter on an empty field, `×`, `Esc` or a tap beside the
+dialog closes it. The catalog comes from the new
+`GET_CATALOG` / `CATALOG_DATA` socket pair, served by `BringClient.getCatalogArticles()` — the public
+locale files the module already fetches for grouping, so no extra requests and no new dependencies.
 
 `.bring-empty-placeholder` has no CSS rule of its own and inherits the surrounding list styling; add
 one in `css/styles.css` if it should stand out.

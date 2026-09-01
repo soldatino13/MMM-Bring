@@ -8,6 +8,7 @@
  * # Modified: 2026-07-06 21:41 - v2.0.0: MuseoSans-300 removed (paid weight);
  *   item spec uses "Roboto Condensed"; added .bring-section-header.
  * # Modified: 2026-07-06 22:44 - QA: removed duplicate border-radius on .bring-list-item-content.
+ * # Modified: 2026-08-31 - .bring-item-pending (optimistic UI) and the add-item modal.
  *****************************************************/
 
 /*
@@ -189,4 +190,75 @@
     margin: 6px 0 2px 0;
     text-transform: uppercase;
     letter-spacing: 0.05em;
+}
+
+/*
+*  PENDING ITEM (optimistic UI: mutation in flight, not yet confirmed by a poll)
+*/
+
+.bring-item-pending {
+    opacity: 0.5;
+    pointer-events: none; /* swallows a double tap while the backend catches up */
+}
+
+/*
+*  ADD-ITEM MODAL (useKeyboard: true)
+*/
+
+.bring-modal-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, 0.7);
+}
+
+.bring-modal {
+    min-width: 340px;
+    max-width: 90vw;
+    padding: 20px;
+    border-radius: 12px;
+    background: #1a1a1a;
+}
+
+.bring-modal-close {
+    float: right;
+    font-size: 1.4rem;
+    background: transparent;
+    color: #888;
+    border: none;
+    cursor: pointer;
+    touch-action: manipulation;
+}
+
+.bring-modal-input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 12px;
+    font-size: 1.4rem;
+    border-radius: 8px;
+    background: #2a2a2a;
+    color: #fff;
+    border: 1px solid #555;
+}
+
+.bring-modal-suggestions {
+    max-height: 60vh;
+    overflow-y: auto;
+}
+
+.bring-suggestion-item {
+    padding: 14px 12px;
+    font-size: 1.2rem;
+    color: #fff;
+    cursor: pointer;
+    border-bottom: 1px solid #333;
+    touch-action: manipulation;
+}
+
+.bring-suggestion-item:hover,
+.bring-suggestion-item:active {
+    background: #333;
 }
